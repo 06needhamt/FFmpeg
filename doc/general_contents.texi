@@ -532,6 +532,8 @@ library:
 @item American Laser Games MM   @tab   @tab X
     @tab Multimedia format used in games like Mad Dog McCree.
 @item 3GPP AMR                  @tab X @tab X
+@item AMAREC AMV2 raw video    @tab   @tab X
+    @tab Headerless record stream (.amv2) of the AmaRecTV capture codec.
 @item Amazing Studio Packed Animation File  @tab   @tab X
     @tab Multimedia format used in game Heart Of Darkness.
 @item Apple HTTP Live Streaming @tab   @tab X

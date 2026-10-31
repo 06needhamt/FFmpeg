@@ -32,6 +32,24 @@ Raw Audio Data Transport Stream AAC demuxer.
 This demuxer is used to demux an ADTS input containing a single AAC stream
 alongwith any ID3v1/2 or APE tags in it.
 
+@section amv2
+
+AMAREC AMV2 raw stream demuxer.
+
+This demuxer reads the headerless record stream written by the AMV2 codec
+of AmaRecTV (.amv2 files).  The stream records neither its picture size nor
+its frame rate, so both are options.  AMV2 in an AVI file needs no
+demuxer of its own.
+
+This demuxer accepts the following options:
+@table @option
+@item video_size
+Set the frame size. The default is @code{320x240}.
+
+@item framerate
+Set the frame rate. The default is @code{30}.
+@end table
+
 @section apng
 
 Animated Portable Network Graphics demuxer.
