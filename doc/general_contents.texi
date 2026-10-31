@@ -1017,6 +1017,8 @@ following image formats are supported:
 @item American Laser Games MM  @tab    @tab X
     @tab Used in games like Mad Dog McCree.
 @item Amuse Graphics Movie   @tab     @tab  X
+@item AMAREC AMV2            @tab     @tab  X
+    @tab The AmaRecTV capture codec, fourcc AMV2.  Not the Actions Media Video decoded as @samp{AMV Video}.
 @item AMV Video              @tab  X  @tab  X
     @tab Used in Chinese MP3 players.
 @item ANSI/ASCII art         @tab     @tab  X
