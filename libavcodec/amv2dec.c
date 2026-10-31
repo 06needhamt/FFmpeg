@@ -41,7 +41,21 @@
  *
  * The decoder outputs the units as they are: RGB24 for the RGB layout and
  * YUYV422 for the YUY2 one.
+ *
+ * A frame is raw (a keyframe holding its units) or coded in one of three
+ * modes, told apart by the stream format's shift (0: A, 1: B, 2: C) or, in
+ * a bare stream, by which one parses:
+ *
+ *   A  a presence bit per group, then 4 byte literals
+ *   B  a two bit code per group: unchanged, literal, 1 byte or 2 byte deltas
+ *
+ * Both walk the units in order, six (RGB) or eight (YUY2) groups of four
+ * bytes to a unit.  An inter frame applies them to the previous frame.  A
+ * keyframe predicts each group from the group before it in its plane block,
+ * the first one from where the unit before left off.
  */
+
+#include <string.h>
 
 #include "libavutil/imgutils.h"
 #include "libavutil/intreadwrite.h"
@@ -67,21 +81,71 @@ enum AMV2Profile {
     AMV2_PROFILE_YUY2,      ///< 32 byte units, 8x2 pixels, YUYV422 out
 };
 
+enum AMV2Mode {
+    AMV2_MODE_UNKNOWN = -1,
+    AMV2_MODE_A,
+    AMV2_MODE_B,
+    AMV2_NB_AB_MODES,
+};
+
+/** Token layout of modes A and B. */
+typedef struct AMV2Token {
+    uint8_t token_bytes;    ///< bytes of the unit's token
+    uint8_t code_bits;      ///< bits of each group's code in it
+    uint8_t cost[4];        ///< payload bytes each code consumes
+} AMV2Token;
+
+static const AMV2Token amv2_modes[AMV2_NB_AB_MODES] = {
+    [AMV2_MODE_A] = { 1, 1, { 0, 4, 0, 0 } },   ///< 1 = literal
+    [AMV2_MODE_B] = { 2, 2, { 0, 4, 1, 2 } },   ///< 1 = literal, 2 = 1, 3 = 2 bytes
+};
+
+/** The plane block each group of a unit belongs to, and the block's groups. */
+static const struct {
+    uint8_t lane[8];
+    uint8_t begin[3], end[3];
+} amv2_lanes[2] = {
+    [AMV2_PROFILE_RGB]  = { { 0, 0, 1, 1, 2, 2 },
+                            { 0, 2, 4 }, { 2, 4, 6 } },
+    [AMV2_PROFILE_YUY2] = { { 0, 0, 0, 0, 1, 1, 2, 2 },
+                            { 0, 4, 6 }, { 4, 6, 8 } },
+};
+
+/** The order the two-byte form spreads its four nibbles over the lanes. */
+static const uint8_t amv2_nibble_order[4] = { 0, 2, 1, 3 };
+
 typedef struct AMV2Context {
     AVClass *class;
     int interlace_opt;      ///< user option: -1 from the stream format
 
     int profile;            ///< enum AMV2Profile
+    int mode;               ///< enum AMV2Mode, or unknown
     int interlace;          ///< swap rows 1 and 2 of every four
 
+    int groups;             ///< groups of four bytes to a unit
+    int unit_bytes;
+    int units_per_row;      ///< units across the picture
+    int n_rows;             ///< unit rows down it
     size_t frame_bytes;     ///< bytes of one frame's units
-    uint8_t *units;         ///< the frame's units: the last decoded frame
+    uint8_t *buf[2];        ///< frames' units, the last one decoded in buf[ref]
+    int ref;                ///< index into buf of the last frame, or -1
 } AMV2Context;
 
 /** Frame bytes of a profile at the given size. */
 static size_t amv2_frame_bytes(int profile, int width, int height)
 {
     return (size_t)width * height * (profile == AMV2_PROFILE_RGB ? 3 : 2);
+}
+
+/** Fill in the geometry of a profile at the stream's size. */
+static void amv2_geometry(AMV2Context *s, int profile, int width, int height)
+{
+    s->profile       = profile;
+    s->groups        = profile == AMV2_PROFILE_RGB ? 6 : 8;
+    s->unit_bytes    = 4 * s->groups;
+    s->units_per_row = width / (profile == AMV2_PROFILE_RGB ? 4 : 8);
+    s->n_rows        = height / 2;
+    s->frame_bytes   = amv2_frame_bytes(profile, width, height);
 }
 
 /**
@@ -91,15 +155,24 @@ static int amv2_set_profile(AVCodecContext *avctx, int profile)
 {
     AMV2Context *s = avctx->priv_data;
 
-    s->profile     = profile;
-    s->frame_bytes = amv2_frame_bytes(profile, avctx->width, avctx->height);
+    amv2_geometry(s, profile, avctx->width, avctx->height);
     avctx->pix_fmt = profile == AMV2_PROFILE_RGB ? AV_PIX_FMT_RGB24
                                                  : AV_PIX_FMT_YUYV422;
 
-    s->units = av_mallocz(s->frame_bytes);
-    if (!s->units)
-        return AVERROR(ENOMEM);
+    for (int i = 0; i < 2; i++) {
+        s->buf[i] = av_mallocz(s->frame_bytes);
+        if (!s->buf[i])
+            goto fail;
+    }
     return 0;
+
+fail:
+    av_freep(&s->buf[0]);
+    av_freep(&s->buf[1]);
+    s->profile = AMV2_PROFILE_UNKNOWN;
+    avctx->pix_fmt = AV_PIX_FMT_NONE;
+
+    return AVERROR(ENOMEM);
 }
 
 static av_cold int amv2_decode_init(AVCodecContext *avctx)
@@ -118,6 +191,8 @@ static av_cold int amv2_decode_init(AVCodecContext *avctx)
         return ret;
 
     s->profile   = AMV2_PROFILE_UNKNOWN;
+    s->mode      = AMV2_MODE_UNKNOWN;
+    s->ref       = -1;
     s->interlace = s->interlace_opt > 0;
 
     /* The stream format an AVI carries after its BITMAPINFOHEADER:
@@ -125,6 +200,7 @@ static av_cold int amv2_decode_init(AVCodecContext *avctx)
     if (avctx->extradata_size >= 20) {
         const uint8_t *ed = avctx->extradata;
         const uint32_t coded = AV_RL32(ed + 12);
+        const uint32_t shift = AV_RL32(ed + 4);
         const uint32_t flags = AV_RL32(ed + 16);
 
         if (coded == MKTAG('Y', '4', '2', '2'))
@@ -136,6 +212,9 @@ static av_cold int amv2_decode_init(AVCodecContext *avctx)
             ret = 0;
         if (ret < 0)
             return ret;
+        /* shifts 0-2 and 3-5 code modes A, B and C of the two layouts */
+        if (shift < 6 && shift % 3 < AMV2_NB_AB_MODES)
+            s->mode = shift % 3;
         if (s->interlace_opt < 0)
             s->interlace = !!(flags & 2);
     }
@@ -147,7 +226,8 @@ static av_cold int amv2_decode_close(AVCodecContext *avctx)
 {
     AMV2Context *s = avctx->priv_data;
 
-    av_freep(&s->units);
+    av_freep(&s->buf[0]);
+    av_freep(&s->buf[1]);
     return 0;
 }
 
@@ -224,14 +304,169 @@ static void amv2_interlace(uint8_t *dst, ptrdiff_t linesize, int row_bytes,
     }
 }
 
+/** Turn the bytes a code consumed into its group's four bytes. */
+static void amv2_expand(const uint8_t *src, int cost, const uint8_t pred[4],
+                        uint8_t dst[4])
+{
+    uint8_t v[4];
+
+    switch (cost) {
+    case 0:
+        memcpy(v, pred, 4);
+        break;
+    case 4:
+        memcpy(v, src, 4);
+        break;
+    case 1:
+        /* four 2 bit deltas, -2..+1, lane i in bits 2i and 2i + 1 */
+        for (int i = 0; i < 4; i++) {
+            int d = (src[0] >> (2 * i)) & 3;
+
+            v[i] = pred[i] + (d >= 2 ? d - 4 : d);
+        }
+        break;
+    default: {
+        /* four 4 bit deltas, -8..+7, in the order 0, 2, 1, 3 */
+        const unsigned w = AV_RL16(src);
+
+        for (int i = 0; i < 4; i++) {
+            int d = (w >> (4 * amv2_nibble_order[i])) & 15;
+
+            v[i] = pred[i] + (d >= 8 ? d - 16 : d);
+        }
+        break;
+    }
+    }
+    memcpy(dst, v, 4);
+}
+
+/**
+ * Walk the units of a mode A or B payload.
+ *
+ * Adds wrap modulo 256.  A keyframe predicts from its own previous groups,
+ * its three predictor slots starting at zero once per frame and running on
+ * from one unit row into the next.  Every group of an inter frame is a delta
+ * on, or a literal over, the group `out` already holds.
+ *
+ * @param out  the frame's units, holding the previous frame for an inter
+ *             frame, or NULL to only check that the payload parses
+ * @return 0 if the payload is made of whole units and no byte is left over
+ */
+static int amv2_walk(const AMV2Context *s, int mode, int intra,
+                     const uint8_t *payload, size_t len, uint8_t *out)
+{
+    const AMV2Token *m = &amv2_modes[mode];
+    const uint8_t *lane = amv2_lanes[s->profile].lane;
+    const unsigned mask = (1u << m->code_bits) - 1;
+    const unsigned used = m->code_bits * s->groups;
+    uint8_t pred[3][4] = { { 0 } };
+    uint8_t codes[8];
+    const uint8_t *src[8];
+    size_t pos = 0;
+
+    for (int u = 0; u < s->units_per_row * s->n_rows; u++) {
+        uint32_t token = 0;
+
+        if ((size_t)m->token_bytes > len - pos)
+            return AVERROR_INVALIDDATA;
+        for (int b = 0; b < m->token_bytes; b++)
+            token |= (uint32_t)payload[pos + b] << (8 * b);
+        pos += m->token_bytes;
+        if (token >> used)
+            return AVERROR_INVALIDDATA;     /* bits above the last group */
+
+        /* group 0 is in the token's low bits */
+        for (int g = 0; g < s->groups; g++) {
+            const int code = (token >> (m->code_bits * g)) & mask;
+            const int cost = m->cost[code];
+
+            if ((size_t)cost > len - pos)
+                return AVERROR_INVALIDDATA;
+            codes[g] = code;
+            src[g]   = payload + pos;
+            pos     += cost;
+        }
+        if (!out)
+            continue;
+
+        if (!intra) {
+            uint8_t *unit = out + (size_t)u * s->unit_bytes;
+
+            for (int g = 0; g < s->groups; g++)
+                if (codes[g])
+                    amv2_expand(src[g], m->cost[codes[g]], unit + 4 * g,
+                                unit + 4 * g);
+        } else {
+            uint8_t *unit = out + (size_t)u * s->unit_bytes;
+
+            for (int g = 0; g < s->groups; g++) {
+                const int l = lane[g];
+                uint8_t *grp = unit + 4 * g;
+                const uint8_t *base = g == amv2_lanes[s->profile].begin[l]
+                                      ? pred[l] : grp - 4;
+
+                amv2_expand(src[g], m->cost[codes[g]], base, grp);
+                if (g + 1 == amv2_lanes[s->profile].end[l])
+                    memcpy(pred[l], grp, 4);
+            }
+        }
+    }
+    return pos == len ? 0 : AVERROR_INVALIDDATA;
+}
+
+/** Black luma and grey chroma: what an inter frame without a reference adds to. */
+static void amv2_neutral_frame(const AMV2Context *s, uint8_t *out)
+{
+    if (s->profile == AMV2_PROFILE_RGB) {
+        memset(out, 0, s->frame_bytes);
+        return;
+    }
+    for (int u = 0; u < s->units_per_row * s->n_rows; u++) {
+        memset(out + (size_t)u * 32,      0x00, 16);
+        memset(out + (size_t)u * 32 + 16, 0x80, 16);
+    }
+}
+
+/**
+ * Tell the layout and the mode from a payload that is neither raw nor mode C:
+ * the first layout and mode, RGB before YUY2 and A before B, that it parses
+ * as.  A layout and a mode already known are not asked again.
+ */
+static int amv2_detect(AVCodecContext *avctx, int intra,
+                       const uint8_t *payload, size_t len)
+{
+    AMV2Context *s = avctx->priv_data;
+    const int pinned = s->profile;
+    int ret;
+
+    for (int p = AMV2_PROFILE_RGB; p <= AMV2_PROFILE_YUY2; p++) {
+        if (pinned != AMV2_PROFILE_UNKNOWN && pinned != p)
+            continue;
+        amv2_geometry(s, p, avctx->width, avctx->height);
+        for (int mode = 0; mode < AMV2_NB_AB_MODES; mode++) {
+            if (s->mode != AMV2_MODE_UNKNOWN && s->mode != mode)
+                continue;
+            if (amv2_walk(s, mode, intra, payload, len, NULL) < 0)
+                continue;
+            if (!s->buf[0] && (ret = amv2_set_profile(avctx, p)) < 0)
+                return ret;
+            s->mode = mode;
+            return 0;
+        }
+    }
+    s->profile = pinned;
+    return AVERROR_INVALIDDATA;
+}
+
 static int amv2_decode_frame(AVCodecContext *avctx, AVFrame *frame,
                              int *got_frame, AVPacket *avpkt)
 {
     AMV2Context *s = avctx->priv_data;
     const uint8_t *data = avpkt->data;
-    size_t size, len, raw_bytes;
+    size_t size, len;
     uint32_t tag;
-    int key, ret;
+    uint8_t *cur;
+    int key, raw, ret;
 
     if (avpkt->size < 8)
         return AVERROR_INVALIDDATA;
@@ -245,32 +480,52 @@ static int amv2_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     len  = size - 8;
     data += 8;
 
-    if (s->profile == AMV2_PROFILE_UNKNOWN) {
-        /* a raw frame says which layout the stream has */
+    /* what follows the record is mode C's auxiliary block */
+    if (avpkt->size > size)
+        return AVERROR_PATCHWELCOME;
+
+    /* a raw frame says which layout the stream has */
+    if (s->profile == AMV2_PROFILE_UNKNOWN && key) {
         for (int p = AMV2_PROFILE_RGB; p <= AMV2_PROFILE_YUY2; p++) {
-            raw_bytes = amv2_frame_bytes(p, avctx->width, avctx->height);
-            if (key && (len == raw_bytes || len == raw_bytes + AMV2_TRAILER)) {
+            size_t raw_bytes = amv2_frame_bytes(p, avctx->width, avctx->height);
+
+            if (len == raw_bytes || len == raw_bytes + AMV2_TRAILER) {
                 if ((ret = amv2_set_profile(avctx, p)) < 0)
                     return ret;
                 break;
             }
         }
-        if (s->profile == AMV2_PROFILE_UNKNOWN)
-            return AVERROR_INVALIDDATA;
+    }
+    raw = key && s->profile != AMV2_PROFILE_UNKNOWN &&
+          (len == s->frame_bytes || len == s->frame_bytes + AMV2_TRAILER);
+
+    if (!raw && (s->profile == AMV2_PROFILE_UNKNOWN ||
+                 s->mode == AMV2_MODE_UNKNOWN)) {
+        if ((ret = amv2_detect(avctx, key, data, len)) < 0)
+            return ret;
     }
 
-    if (!key || (len != s->frame_bytes && len != s->frame_bytes + AMV2_TRAILER))
-        return AVERROR_PATCHWELCOME;
-    memcpy(s->units, data, s->frame_bytes);
+    cur = s->buf[s->ref == 0];
+    if (raw) {
+        memcpy(cur, data, s->frame_bytes);
+    } else {
+        if (s->ref < 0)
+            amv2_neutral_frame(s, cur);
+        else if (!key)
+            memcpy(cur, s->buf[s->ref], s->frame_bytes);
+        if ((ret = amv2_walk(s, s->mode, key, data, len, cur)) < 0)
+            return ret;
+    }
+    s->ref = s->ref == 0;
 
     if ((ret = ff_get_buffer(avctx, frame, 0)) < 0)
         return ret;
 
     if (s->profile == AMV2_PROFILE_RGB)
-        amv2_rgb_to_picture(s->units, frame->data[0], frame->linesize[0],
+        amv2_rgb_to_picture(cur, frame->data[0], frame->linesize[0],
                             avctx->width, avctx->height);
     else
-        amv2_yuy2_to_picture(s->units, frame->data[0], frame->linesize[0],
+        amv2_yuy2_to_picture(cur, frame->data[0], frame->linesize[0],
                              avctx->width, avctx->height);
     if (s->interlace)
         amv2_interlace(frame->data[0], frame->linesize[0],
@@ -285,6 +540,13 @@ static int amv2_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     }
     *got_frame = 1;
     return avpkt->size;
+}
+
+static av_cold void amv2_decode_flush(AVCodecContext *avctx)
+{
+    AMV2Context *s = avctx->priv_data;
+
+    s->ref = -1;
 }
 
 #define OFFSET(x) offsetof(AMV2Context, x)
@@ -311,6 +573,7 @@ const FFCodec ff_amarec_amv2_decoder = {
     .p.priv_class   = &amv2_class,
     .priv_data_size = sizeof(AMV2Context),
     .init           = amv2_decode_init,
+    .flush          = amv2_decode_flush,
     .close          = amv2_decode_close,
     FF_CODEC_DECODE_CB(amv2_decode_frame),
     .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
