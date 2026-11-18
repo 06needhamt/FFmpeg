@@ -474,6 +474,14 @@ ffmpeg -f dvdvideo -menu 1 -menu_lu 1 -menu_vts 1 -pgc 1 -pg 1 -i <path to DVD> 
 @end example
 @end itemize
 
+@section dynacolor
+
+Dynacolor MVC recordings expose each supported video channel as a
+separate stream, with the channel number as its stream ID. Record
+timestamps have one-second resolution: the demuxer places the records of
+each second on a 25 or 30 fps grid. After a seek that does not end at a
+record, such as a byte seek, reading resumes at the next record.
+
 @section ea
 
 Electronic Arts Multimedia format demuxer.
