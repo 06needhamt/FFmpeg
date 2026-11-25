@@ -1481,6 +1481,33 @@ Use @command{ffmpeg} to convert the input:
 ffmpeg -i INPUT -s:v 720x480 -pix_fmt yuv411p -r 29.97 -ac 2 -ar 48000 -y out.dv
 @end example
 
+@section dynacolor
+Dynacolor MVC muxer. It writes each MJPEG, MPEG-4 Part 2 or H.264 video
+stream to a separate channel.
+
+Record timestamps have one-second resolution. The demuxer assigns
+records to a 25 or 30 fps grid. When a channel has more records in a
+second than its grid can hold, the reconstructed timestamps drift
+behind the record times; the muxer warns when this happens.
+
+AVI files may store packed MPEG-4 B-pictures, with more than one coded
+picture in a packet. The muxer unpacks them with the
+@samp{mpeg4_unpack_bframes} bitstream filter, so each picture gets its
+own record. With automatic bitstream filters disabled, apply it
+explicitly:
+@example
+ffmpeg -i input.avi -map 0:v -c:v copy -bsf:v mpeg4_unpack_bframes output.dyna
+@end example
+
+When stream copying paired-field MJPEG from AVI, both JPEG fields are
+stored, but Dynacolor does not carry the full frame height from the AVI
+header. FFmpeg may decode only one field per frame. To preserve the
+displayed height, re-encode the video as one JPEG per frame instead of
+copying the packets, for example:
+@example
+ffmpeg -i input.avi -map 0:v -c:v mjpeg output.dyna
+@end example
+
 @section ffmetadata
 FFmpeg metadata muxer.
 
