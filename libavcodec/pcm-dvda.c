@@ -87,7 +87,7 @@ static_assert(sizeof(PCMDVDAHeader) == 11, "unexpected header padding");
  * Downmix extradata, as exported by the dvdaudio demuxer
  * (libavformat/dvdaudiodec.c): "DVDM", version, flags, 2 reserved bytes,
  * then the title set's 16 downmix coefficient tables (ATS_DM_COEFT) as
- * 8 channel slots, in stream order, of (left, right) gain codes.
+ * 8 speaker slots (L, R, C, Ls or S, Rs, LFE, 2 unused) of (left, right) gain codes.
  */
 #define DM_MAGIC            MKBETAG('D', 'V', 'D', 'M')
 #define DM_VERSION          1
@@ -104,6 +104,7 @@ typedef struct PCMDVDAContext {
     int group_channels[2];   // Channels in group 1 / group 2 (0 = unused)
     int group_bits[2];       // Quantization of group 1 / group 2
     uint8_t group_map[2][6]; // Stream channel -> native layout position
+    uint8_t dm_slot[6];      // Stream channel -> downmix table slot
 
     int dm_present;                          // downmix tables received
     int dm_flags;                            // DM_FLAG_*
@@ -157,6 +158,24 @@ static const struct {
     [19] = { 4, 1, { CH_L, CH_R, CH_LS, CH_RS, CH_C } },
     [20] = { 4, 2, { CH_L, CH_R, CH_LS, CH_RS, CH_C, CH_LFE } },
 };
+
+/*
+ * The slots of a downmix table belong to fixed speakers, whatever the
+ * channel assignment: L, R, C, Ls (or S), Rs, LFE (the order dvda-author
+ * writes, and libdvdread's 5.1 example).
+ */
+static int downmix_slot(uint64_t ch)
+{
+    switch (ch) {
+    case CH_L:   return 0;
+    case CH_R:   return 1;
+    case CH_C:   return 2;
+    case CH_LS:
+    case CH_S:   return 3;
+    case CH_RS:  return 4;
+    default:     return 5; /* CH_LFE */
+    }
+}
 
 static void pcm_dvda_parse_downmix(AVCodecContext *avctx,
                                    const uint8_t *data, size_t size)
@@ -214,8 +233,9 @@ static int pcm_dvda_export_downmix(AVCodecContext *avctx, AVFrame *frame,
         for (int n = 0; n < s->channels; n++) {
             int g   = n >= s->group_channels[0];
             int idx = s->group_map[g][n - g * s->group_channels[0]];
-            *av_downmix_matrix_coeff(dm, 0, idx) = pcm_dvda_downmix_gain(s->dm_codes[table][n][0]);
-            *av_downmix_matrix_coeff(dm, 1, idx) = pcm_dvda_downmix_gain(s->dm_codes[table][n][1]);
+            int slot = s->dm_slot[n];
+            *av_downmix_matrix_coeff(dm, 0, idx) = pcm_dvda_downmix_gain(s->dm_codes[table][slot][0]);
+            *av_downmix_matrix_coeff(dm, 1, idx) = pcm_dvda_downmix_gain(s->dm_codes[table][slot][1]);
         }
         s->dm_matrix = av_buffer_create((uint8_t *)dm, size, NULL, NULL, 0);
         if (!s->dm_matrix) {
@@ -332,6 +352,7 @@ static int pcm_dvda_parse_header(AVCodecContext *avctx,
     for (int i = 0; i < s->channels; i++) {
         uint64_t ch = channel_assignments[assignment].channels[i];
         int pos = av_popcount64(mask & (ch - 1));
+        s->dm_slot[i] = downmix_slot(ch);
         if (i < s->group_channels[0])
             s->group_map[0][i] = pos;
         else
