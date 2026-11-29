@@ -43,6 +43,7 @@
 #include "avio_internal.h"
 #include "demux.h"
 #include "internal.h"
+#include "url.h"
 
 #define DVDAUDIO_BLOCK_SIZE        AUDVD_SECTOR_SIZE
 #define DVDAUDIO_TIME_BASE_Q       (AVRational) { 1, AUDVD_PTS_HZ }
@@ -328,9 +329,11 @@ static int dvdaudio_check_cppm(AVFormatContext *s)
 }
 
 /*
- * The AVIO read callback of the inner demuxer. A track boundary (or any
- * timestamp discontinuity) ends the data of the current instance, so that
- * it is reopened for the next track.
+ * The AVIO read callback of the inner demuxer. A track start (with or
+ * without an STC discontinuity) or any other timestamp discontinuity ends
+ * the data of the current instance, so that it is reopened for the next
+ * run: its timestamps are rebased on, and its downmix flags taken from, the
+ * track it belongs to.
  */
 static int dvdaudio_subdemux_read_data(void *opaque, uint8_t *buf, int buf_size)
 {
@@ -342,11 +345,16 @@ static int dvdaudio_subdemux_read_data(void *opaque, uint8_t *buf, int buf_size)
     for (;;) {
         audvd_pos pos;
 
+        /* a long scrambled stretch is skipped inside this loop */
+        if (ff_check_interrupt(&s->interrupt_callback))
+            return AVERROR_EXIT;
+
         ret = audvd_reader_tell(c->reader, &pos);
         if (ret < 0)
             goto subdemux_eof;
 
-        if (!c->subdemux_fresh && (pos.flags & AUDVD_POS_DISCONTINUITY)) {
+        if (!c->subdemux_fresh &&
+            (pos.flags & (AUDVD_POS_DISCONTINUITY | AUDVD_POS_TRACK_START))) {
             c->subdemux_reset = 1;
             ret = AUDVD_ERR_EOF;
             goto subdemux_eof;
